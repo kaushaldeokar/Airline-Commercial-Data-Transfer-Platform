@@ -1,0 +1,177 @@
+name: airline-platform
+x-service: &application
+  image: airline-commercial-platform:local
+  build: .
+  restart: on-failure
+  environment: &application-environment
+    KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+    SCHEMA_REGISTRY_URL: http://schema-registry:8081
+    DB_URL: jdbc:postgresql://postgres:5432/airlines
+    DB_USER: ${DB_USER:-airlines}
+    DB_PASSWORD: ${DB_PASSWORD:-airlines}
+    MINIO_ENDPOINT: http://minio:9000
+    MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-minioadmin}
+    MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-minioadmin}
+  depends_on:
+    topics-init:
+      condition: service_completed_successfully
+    schemas-init:
+      condition: service_completed_successfully
+    postgres:
+      condition: service_healthy
+    db-init:
+      condition: service_completed_successfully
+    minio:
+      condition: service_started
+
+services:
+  kafka:
+    image: confluentinc/cp-kafka:7.7.1
+    environment:
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:29093
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:29092,CONTROLLER://0.0.0.0:29093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-topics --bootstrap-server localhost:29092 --list >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 20
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+  topics-init:
+    image: confluentinc/cp-kafka:7.7.1
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "-ec"]
+    command:
+      - |
+        for topic in flight-search booking-created schedule-change conversion-metrics schedule-impact; do
+          kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic "$$topic" --partitions 3 --replication-factor 1
+        done
+  schema-registry:
+    image: confluentinc/cp-schema-registry:7.7.1
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      SCHEMA_REGISTRY_HOST_NAME: schema-registry
+      SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
+      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: kafka:29092
+      SCHEMA_REGISTRY_KAFKASTORE_TOPIC_REPLICATION_FACTOR: 1
+  schemas-init:
+    image: python:3.12-alpine
+    depends_on:
+      schema-registry:
+        condition: service_started
+    volumes:
+      - ./src/main/resources/avro:/schemas:ro
+      - ./scripts/register-schemas.py:/register-schemas.py:ro
+    command: ["python", "/register-schemas.py"]
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: airlines
+      POSTGRES_USER: ${DB_USER:-airlines}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-airlines}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d airlines"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+  db-init:
+    image: postgres:16-alpine
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGHOST: postgres
+      PGDATABASE: airlines
+      PGUSER: ${DB_USER:-airlines}
+      PGPASSWORD: ${DB_PASSWORD:-airlines}
+    volumes:
+      - ./src/main/resources/schema.sql:/schema.sql:ro
+    command: ["psql", "-v", "ON_ERROR_STOP=1", "-f", "/schema.sql"]
+  minio:
+    image: bitnamilegacy/minio:2024.12.18-debian-12-r1
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:-minioadmin}
+    volumes:
+      - minio-data:/bitnami/minio/data
+  api:
+    <<: *application
+    environment:
+      <<: *application-environment
+      PLATFORM_ROLE: producer
+    ports:
+      - "127.0.0.1:${API_PORT-8080}:8080"
+  streams:
+    <<: *application
+    environment:
+      <<: *application-environment
+      PLATFORM_ROLE: streams
+  revenue:
+    <<: *application
+    environment:
+      <<: *application-environment
+      PLATFORM_ROLE: revenue
+  inventory:
+    <<: *application
+    environment:
+      <<: *application-environment
+      PLATFORM_ROLE: inventory
+  pricing:
+    <<: *application
+    environment:
+      <<: *application-environment
+      PLATFORM_ROLE: pricing
+  notification:
+    <<: *application
+    environment:
+      <<: *application-environment
+      PLATFORM_ROLE: notification
+  planning:
+    <<: *application
+    environment:
+      <<: *application-environment
+      PLATFORM_ROLE: planning
+  archive:
+    <<: *application
+    environment:
+      <<: *application-environment
+      PLATFORM_ROLE: archive
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+  grafana:
+    image: grafana/grafana:11.4.0
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT-3000}:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}
+    volumes:
+      - ./monitoring/grafana/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./monitoring/grafana/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./monitoring/grafana/airline-dashboard.json:/var/lib/grafana/dashboards/airline-dashboard.json:ro
+
+volumes:
+  kafka-data:
+  postgres-data:
+  minio-data:

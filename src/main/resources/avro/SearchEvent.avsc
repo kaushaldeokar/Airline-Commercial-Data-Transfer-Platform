@@ -1,0 +1,1 @@
+{"type":"record","name":"SearchEvent","namespace":"com.airlines.events","fields":[{"name":"eventId","type":"string"},{"name":"routeId","type":"string"},{"name":"travelDate","type":"string"},{"name":"passengers","type":"int"},{"name":"occurredAt","type":"long"}]}

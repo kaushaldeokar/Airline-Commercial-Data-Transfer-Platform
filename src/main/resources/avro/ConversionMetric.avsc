@@ -1,0 +1,1 @@
+{"type":"record","name":"ConversionMetric","namespace":"com.airlines.events","fields":[{"name":"routeId","type":"string"},{"name":"windowStart","type":"long"},{"name":"windowEnd","type":"long"},{"name":"searches","type":"long"},{"name":"bookings","type":"long"},{"name":"conversionRate","type":["null","double"],"default":null}]}

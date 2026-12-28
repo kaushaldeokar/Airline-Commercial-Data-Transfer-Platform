@@ -1,0 +1,17 @@
+groups:
+  - name: airline
+    rules:
+      - alert: AirlineServiceDown
+        expr: up{job="airline-services"} == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Airline service {{ $labels.instance }} is down"
+      - alert: AirlineConsumerLagHigh
+        expr: kafka_consumer_fetch_manager_records_lag_max{job="airline-services"} > 1000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Kafka consumer lag is high on {{ $labels.instance }}"

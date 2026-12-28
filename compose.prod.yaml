@@ -1,0 +1,292 @@
+name: airline-platform
+
+# Production-oriented topology. Required secrets have no defaults; Compose aborts if they are unset.
+# Usage: docker compose -f compose.prod.yaml --env-file .env.prod up -d
+
+x-logging: &logging
+  driver: json-file
+  options: { max-size: "20m", max-file: "5" }
+
+x-hardened: &hardened
+  restart: unless-stopped
+  logging: *logging
+  security_opt: ["no-new-privileges:true"]
+  stop_grace_period: 30s
+
+x-kafka: &kafka
+  <<: *hardened
+  image: confluentinc/cp-kafka:7.7.1
+  networks: [backend]
+  environment: &kafka-env
+    CLUSTER_ID: ${KAFKA_CLUSTER_ID:?generate with kafka-storage random-uuid}
+    KAFKA_PROCESS_ROLES: broker,controller
+    KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka-1:29093,2@kafka-2:29093,3@kafka-3:29093
+    KAFKA_LISTENERS: INTERNAL://0.0.0.0:29092,CONTROLLER://0.0.0.0:29093
+    KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+    KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+    KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+    KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+    KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+    KAFKA_MIN_INSYNC_REPLICAS: 2
+    KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+    KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+    KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+    KAFKA_UNCLEAN_LEADER_ELECTION_ENABLE: "false"
+    KAFKA_LOG_RETENTION_HOURS: 168
+    KAFKA_HEAP_OPTS: -Xms1g -Xmx1g
+  healthcheck:
+    test: ["CMD-SHELL", "kafka-broker-api-versions --bootstrap-server localhost:29092 >/dev/null 2>&1"]
+    interval: 15s
+    timeout: 10s
+    retries: 20
+    start_period: 30s
+  deploy:
+    resources:
+      limits: { cpus: "1.5", memory: 2g }
+
+x-app: &app
+  <<: *hardened
+  image: ${APP_IMAGE:-airline-commercial-platform:local}
+  build: .
+  networks: [backend]
+  read_only: true
+  cap_drop: [ALL]
+  tmpfs:
+    - /tmp:size=512m,uid=10001
+  environment: &app-env
+    KAFKA_BOOTSTRAP_SERVERS: kafka-1:29092,kafka-2:29092,kafka-3:29092
+    SCHEMA_REGISTRY_URL: http://schema-registry:8081
+    DB_URL: jdbc:postgresql://postgres:5432/airlines
+    DB_USER: ${DB_USER:-airlines}
+    DB_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD}
+    MINIO_ENDPOINT: http://minio:9000
+    MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:?set MINIO_ACCESS_KEY}
+    MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:?set MINIO_SECRET_KEY}
+    JAVA_TOOL_OPTIONS: -XX:MaxRAMPercentage=75 -XX:+ExitOnOutOfMemoryError
+  healthcheck:
+    test: ["CMD-SHELL", "curl -fsS http://localhost:8080/actuator/health || exit 1"]
+    interval: 15s
+    timeout: 5s
+    retries: 5
+    start_period: 60s
+  depends_on: &app-deps
+    topics-init: { condition: service_completed_successfully }
+    schemas-init: { condition: service_completed_successfully }
+    db-init: { condition: service_completed_successfully }
+    postgres: { condition: service_healthy }
+    minio: { condition: service_healthy }
+  deploy:
+    resources:
+      limits: { cpus: "1.0", memory: 768m }
+
+services:
+  kafka-1:
+    <<: *kafka
+    hostname: kafka-1
+    environment: { <<: *kafka-env, KAFKA_NODE_ID: 1, KAFKA_ADVERTISED_LISTENERS: "INTERNAL://kafka-1:29092" }
+    volumes: [kafka-1-data:/var/lib/kafka/data]
+  kafka-2:
+    <<: *kafka
+    hostname: kafka-2
+    environment: { <<: *kafka-env, KAFKA_NODE_ID: 2, KAFKA_ADVERTISED_LISTENERS: "INTERNAL://kafka-2:29092" }
+    volumes: [kafka-2-data:/var/lib/kafka/data]
+  kafka-3:
+    <<: *kafka
+    hostname: kafka-3
+    environment: { <<: *kafka-env, KAFKA_NODE_ID: 3, KAFKA_ADVERTISED_LISTENERS: "INTERNAL://kafka-3:29092" }
+    volumes: [kafka-3-data:/var/lib/kafka/data]
+
+  topics-init:
+    image: confluentinc/cp-kafka:7.7.1
+    networks: [backend]
+    restart: "no"
+    depends_on:
+      kafka-1: { condition: service_healthy }
+      kafka-2: { condition: service_healthy }
+      kafka-3: { condition: service_healthy }
+    entrypoint: ["/bin/bash", "-ec"]
+    command:
+      - |
+        for topic in flight-search booking-created schedule-change conversion-metrics schedule-impact; do
+          kafka-topics --bootstrap-server kafka-1:29092 --create --if-not-exists --topic "$$topic" \
+            --partitions 6 --replication-factor 3 --config min.insync.replicas=2
+        done
+
+  schema-registry:
+    <<: *hardened
+    image: confluentinc/cp-schema-registry:7.7.1
+    networks: [backend]
+    depends_on:
+      kafka-1: { condition: service_healthy }
+      kafka-2: { condition: service_healthy }
+      kafka-3: { condition: service_healthy }
+      topics-init: { condition: service_completed_successfully }
+    environment:
+      SCHEMA_REGISTRY_HOST_NAME: schema-registry
+      SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
+      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: kafka-1:29092,kafka-2:29092,kafka-3:29092
+      SCHEMA_REGISTRY_KAFKASTORE_TOPIC_REPLICATION_FACTOR: 3
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8081/subjects >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 768m }
+
+  schemas-init:
+    image: python:3.12-alpine
+    networks: [backend]
+    restart: "no"
+    depends_on:
+      schema-registry: { condition: service_healthy }
+    volumes:
+      - ./src/main/resources/avro:/schemas:ro
+      - ./scripts/register-schemas.py:/register-schemas.py:ro
+    command: ["python", "/register-schemas.py"]
+
+  postgres:
+    <<: *hardened
+    image: postgres:16-alpine
+    networks: [backend]
+    environment:
+      POSTGRES_DB: airlines
+      POSTGRES_USER: ${DB_USER:-airlines}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d airlines"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    deploy:
+      resources:
+        limits: { cpus: "1.0", memory: 1g }
+
+  db-init:
+    image: postgres:16-alpine
+    networks: [backend]
+    restart: "no"
+    depends_on:
+      postgres: { condition: service_healthy }
+    environment:
+      PGHOST: postgres
+      PGDATABASE: airlines
+      PGUSER: ${DB_USER:-airlines}
+      PGPASSWORD: ${DB_PASSWORD:?set DB_PASSWORD}
+    volumes:
+      - ./src/main/resources/schema.sql:/schema.sql:ro
+    command: ["psql", "-v", "ON_ERROR_STOP=1", "-f", "/schema.sql"]
+
+  minio:
+    <<: *hardened
+    image: minio/minio:RELEASE.2024-12-18T13-15-44Z
+    networks: [backend]
+    command: ["server", "/data"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:?set MINIO_ACCESS_KEY}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:?set MINIO_SECRET_KEY}
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - minio-data:/data
+    deploy:
+      resources:
+        limits: { cpus: "1.0", memory: 1g }
+
+  api:
+    <<: *app
+    networks: [backend, edge]
+    environment: { <<: *app-env, PLATFORM_ROLE: producer }
+    ports:
+      - "127.0.0.1:${API_PORT:-8080}:8080"
+  streams:
+    <<: *app
+    environment: { <<: *app-env, PLATFORM_ROLE: streams }
+    deploy:
+      resources:
+        limits: { cpus: "1.5", memory: 1g }
+  revenue:
+    <<: *app
+    environment: { <<: *app-env, PLATFORM_ROLE: revenue }
+  inventory:
+    <<: *app
+    environment: { <<: *app-env, PLATFORM_ROLE: inventory }
+  pricing:
+    <<: *app
+    environment: { <<: *app-env, PLATFORM_ROLE: pricing }
+  notification:
+    <<: *app
+    environment: { <<: *app-env, PLATFORM_ROLE: notification }
+  planning:
+    <<: *app
+    environment: { <<: *app-env, PLATFORM_ROLE: planning }
+  archive:
+    <<: *app
+    environment: { <<: *app-env, PLATFORM_ROLE: archive }
+
+  prometheus:
+    <<: *hardened
+    image: prom/prometheus:v2.55.1
+    networks: [backend]
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:9090/-/healthy"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus-data:/prometheus
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 512m }
+
+  grafana:
+    <<: *hardened
+    image: grafana/grafana:11.4.0
+    networks: [backend, edge]
+    depends_on:
+      prometheus: { condition: service_healthy }
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:?set GRAFANA_PASSWORD}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3000/api/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    volumes:
+      - ./monitoring/grafana/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./monitoring/grafana/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./monitoring/grafana/airline-dashboard.json:/var/lib/grafana/dashboards/airline-dashboard.json:ro
+      - grafana-data:/var/lib/grafana
+
+networks:
+  backend:
+    internal: true
+  edge:
+
+volumes:
+  kafka-1-data:
+  kafka-2-data:
+  kafka-3-data:
+  postgres-data:
+  minio-data:
+  prometheus-data:
+  grafana-data:

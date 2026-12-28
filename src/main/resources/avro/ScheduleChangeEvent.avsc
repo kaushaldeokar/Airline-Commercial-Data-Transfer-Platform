@@ -1,0 +1,1 @@
+{"type":"record","name":"ScheduleChangeEvent","namespace":"com.airlines.events","fields":[{"name":"eventId","type":"string"},{"name":"flightId","type":"string"},{"name":"newDeparture","type":"string"},{"name":"reason","type":"string"},{"name":"occurredAt","type":"long"}]}

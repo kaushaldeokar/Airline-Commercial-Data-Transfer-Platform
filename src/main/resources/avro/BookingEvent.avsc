@@ -1,0 +1,1 @@
+{"type":"record","name":"BookingEvent","namespace":"com.airlines.events","fields":[{"name":"eventId","type":"string"},{"name":"routeId","type":"string"},{"name":"flightId","type":"string"},{"name":"bookingId","type":"string"},{"name":"occurredAt","type":"long"}]}
