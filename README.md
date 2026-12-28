@@ -188,6 +188,20 @@ conversion projection and four schedule reaction roles. It adds test events to
 the running environment and does not check the five-second target, MinIO
 contents, schema compatibility failures, or exact booking count in the impact.
 
+## GitHub Actions CI and container image
+
+The GitHub Actions workflow runs Maven tests and builds the Docker image on
+pushes and pull requests to `main`, or when started manually from the Actions
+tab. After tests pass, pushes and manual runs on `main` publish the image to
+GitHub Container Registry as `ghcr.io/<owner>/<repository>:latest` and with
+the commit SHA as a second tag. Owner and repository names are lowercased for
+the image name. Pull requests and manual runs on other branches do not publish.
+
+Publishing uses the automatically provided `GITHUB_TOKEN` and requires
+`packages: write` permission. A newly published package may be private; its
+visibility and access can be managed in GitHub Packages. This workflow does
+not deploy the image or run the Compose smoke test.
+
 ## Jenkins CI/CD
 
 ```mermaid
